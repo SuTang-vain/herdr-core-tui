@@ -218,6 +218,37 @@ fn split_border_hit(
     None
 }
 
+/// Notify once per blocked transition, not on every redraw.
+fn notify_blocked(address: &str, app: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{address} needs an answer\" with title \"Herdr\" subtitle \"{app} is blocked\""
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (address, app);
+        print!("\x07");
+    }
+}
+
+fn blocked_addresses(session: &CoreSession) -> std::collections::HashSet<String> {
+    session
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.tabs)
+        .flat_map(|tab| tab.panes.values())
+        .filter(|pane| pane.core.status_state() == Some("blocked"))
+        .map(|pane| pane.core.address.clone())
+        .collect()
+}
+
 /// First blocked agent, for a persistent footer reminder while it needs input.
 fn blocked_agent(session: &CoreSession) -> Option<String> {
     session
@@ -406,8 +437,10 @@ fn draw(
                     "finished" => {
                         let hint = if pane.agent_session.is_some() {
                             "Press Enter to resume the recorded agent session."
+                        } else if !pane.core.argv.is_empty() {
+                            "Press Enter to restart the original command (no session resume)."
                         } else {
-                            "No recorded agent session. Enter will not start a new one."
+                            "No recorded session or command. Enter will not start a new one."
                         };
                         format!("core terminal {} has finished\n\n{hint}", pane.core.address)
                     }
@@ -555,6 +588,25 @@ fn apply_overlay_outcome(
                 MenuAction::ReloadConfig => {
                     reload_config(current_config, action_error, startup_notice)
                 }
+                MenuAction::CopyPane => match session.copy_focused_text() {
+                    Ok(message) => *startup_notice = Some(message),
+                    Err(err) => *action_error = Some(err.to_string()),
+                },
+                MenuAction::SplitPi | MenuAction::SplitKimi => {
+                    let program = if action == MenuAction::SplitPi {
+                        "pi"
+                    } else {
+                        "kimi"
+                    };
+                    if let Err(err) = session.split_with_argv(
+                        discovery,
+                        Direction::Horizontal,
+                        &[program.to_string()],
+                    ) {
+                        *action_error = Some(err.to_string());
+                    }
+                    save_session(session, action_error);
+                }
                 MenuAction::RenameWorkspace => {
                     let current = session
                         .active_workspace()
@@ -653,6 +705,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
     let mut action_error = None;
     let mut overlay: Option<Overlay> = None;
     let mut split_drag: Option<SplitDrag> = None;
+    let mut notified_blocked = std::collections::HashSet::new();
     let mut current_config = crate::config::Config::load().config;
     save_session(&session, &mut action_error);
 
@@ -704,6 +757,19 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                 }
             }
         }
+        let blocked = blocked_addresses(&session);
+        for address in blocked.difference(&notified_blocked) {
+            let app = session
+                .workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.tabs)
+                .flat_map(|tab| tab.panes.values())
+                .find(|pane| pane.core.address == *address)
+                .and_then(|pane| pane.core.status_app().map(str::to_string))
+                .unwrap_or_else(|| "agent".into());
+            notify_blocked(address, &app);
+        }
+        notified_blocked = blocked;
         if render_dirty.is_pending() {
             render_dirty.take();
             needs_draw = true;

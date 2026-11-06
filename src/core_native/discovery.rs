@@ -15,6 +15,8 @@ pub(crate) struct CoreTerminal {
     pub cwd: Option<String>,
     pub turn: Option<u64>,
     #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
 }
 
@@ -172,6 +174,15 @@ impl CoreDiscovery {
 
     pub(crate) fn create_terminal(&self, cwd: &Path) -> io::Result<CoreTerminal> {
         self.create_terminal_command(cwd, &[], None)
+    }
+
+    /// Create a terminal running a specific command (no resume metadata).
+    pub(crate) fn create_command_terminal(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+    ) -> io::Result<CoreTerminal> {
+        self.create_terminal_command(cwd, argv, None)
     }
 
     pub(crate) fn create_agent_terminal(

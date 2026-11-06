@@ -181,7 +181,21 @@ impl CorePane {
         discovery: &CoreDiscovery,
         context: &CoreRuntimeContext,
     ) -> io::Result<Self> {
-        let core = discovery.create_terminal(&cwd)?;
+        Self::create_with_argv(pane_id, cwd, discovery, context, &[])
+    }
+
+    fn create_with_argv(
+        pane_id: PaneId,
+        cwd: PathBuf,
+        discovery: &CoreDiscovery,
+        context: &CoreRuntimeContext,
+        argv: &[String],
+    ) -> io::Result<Self> {
+        let core = if argv.is_empty() {
+            discovery.create_terminal(&cwd)?
+        } else {
+            discovery.create_command_terminal(&cwd, argv)?
+        };
         match Self::spawn_attach(pane_id, &core.address, cwd.clone(), context) {
             Ok(runtime) => Ok(Self {
                 core,
@@ -316,19 +330,30 @@ impl CorePane {
         if self.agent_session.is_none() {
             self.agent_session = resume::lookup(&self.core.address);
         }
-        let Some(session) = self.agent_session.clone() else {
+        let previous = self.core.address.clone();
+        // Generic fallback: without a recorded agent session, restart the
+        // terminal's original command (no conversation resume).
+        let (core, resumed_session) = if let Some(session) = self.agent_session.clone() {
+            let argv = resume::executable_argv(&session.resume_argv)?;
+            (
+                discovery.create_agent_terminal(&self.cwd, &argv, &previous)?,
+                Some(session),
+            )
+        } else if !self.core.argv.is_empty() {
+            (
+                discovery.create_command_terminal(&self.cwd, &self.core.argv)?,
+                None,
+            )
+        } else {
             return Err(io::Error::other(
-                "no recorded agent session; no new session was started",
+                "no recorded agent session or original command; nothing was started",
             ));
         };
-        let argv = resume::executable_argv(&session.resume_argv)?;
-        let previous = self.core.address.clone();
-        let core = discovery.create_agent_terminal(&self.cwd, &argv, &previous)?;
         match Self::spawn_attach(pane_id, &core.address, self.cwd.clone(), context) {
             Ok(runtime) => {
                 self.core = core;
                 self.runtime = Some(runtime);
-                self.agent_session = Some(session);
+                self.agent_session = resumed_session;
                 Ok(())
             }
             Err(err) => {
@@ -758,6 +783,16 @@ impl CoreSession {
     }
 
     pub fn split(&mut self, discovery: &CoreDiscovery, direction: Direction) -> io::Result<()> {
+        self.split_with_argv(discovery, direction, &[])
+    }
+
+    /// Split with a specific program (e.g. pi/kimi) instead of a plain shell.
+    pub fn split_with_argv(
+        &mut self,
+        discovery: &CoreDiscovery,
+        direction: Direction,
+        argv: &[String],
+    ) -> io::Result<()> {
         let cwd = self
             .focused_pane()
             .map(|pane| pane.cwd.clone())
@@ -775,7 +810,7 @@ impl CoreSession {
             .layout
             .split_pane(target, direction, 0.5)
             .ok_or_else(|| io::Error::other("focused pane is not in the layout"))?;
-        match CorePane::create(pane_id, cwd, discovery, &context) {
+        match CorePane::create_with_argv(pane_id, cwd, discovery, &context, argv) {
             Ok(pane) => {
                 let address = pane.core.address.clone();
                 tab.panes.insert(pane_id, pane);
@@ -1091,6 +1126,27 @@ impl CoreSession {
         }
     }
 
+    /// Copy the focused pane's visible text to the system clipboard.
+    pub fn copy_focused_text(&self) -> io::Result<String> {
+        let pane = self
+            .focused_pane()
+            .ok_or_else(|| io::Error::other("no focused pane"))?;
+        let runtime = pane
+            .runtime
+            .as_ref()
+            .ok_or_else(|| io::Error::other("focused core terminal is detached"))?;
+        let text = runtime.visible_text();
+        if text.trim().is_empty() {
+            return Err(io::Error::other("pane has no text to copy"));
+        }
+        copy_to_clipboard(&text)?;
+        Ok(format!(
+            "copied {} lines from {}",
+            text.lines().count(),
+            pane.core.address
+        ))
+    }
+
     /// Scroll a pane's viewport without changing focus (mouse wheel).
     pub fn scroll_pane(&mut self, pane_id: PaneId, delta: isize) {
         if let Some(pane) = self.find_pane_mut(pane_id) {
@@ -1260,6 +1316,43 @@ impl CoreSession {
 
     pub fn save(&self) -> io::Result<()> {
         super::store::save(&self.snapshot())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    clipboard_pipe("pbcopy", &[], text)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    clipboard_pipe("wl-copy", &[], text)
+        .or_else(|_| clipboard_pipe("xclip", &["-selection", "clipboard"], text))
+}
+
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    clipboard_pipe("clip", &[], text)
+}
+
+#[allow(dead_code)]
+fn clipboard_pipe(program: &str, args: &[&str], text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{program} exited with {status}")))
     }
 }
 

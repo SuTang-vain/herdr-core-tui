@@ -17,6 +17,9 @@ pub(crate) enum MenuAction {
     ReloadConfig,
     Adopt,
     Detach,
+    CopyPane,
+    SplitPi,
+    SplitKimi,
     RenameWorkspace,
     RenameTab,
     /// Only reachable from the settings overlay, not the menu list.
@@ -26,7 +29,10 @@ pub(crate) enum MenuAction {
 const MENU_ITEMS: &[(&str, MenuAction)] = &[
     ("settings", MenuAction::Settings),
     ("keybinds", MenuAction::Keybinds),
+    ("copy pane text", MenuAction::CopyPane),
     ("reload config", MenuAction::ReloadConfig),
+    ("split: pi", MenuAction::SplitPi),
+    ("split: kimi", MenuAction::SplitKimi),
     ("adopt terminal", MenuAction::Adopt),
     ("rename workspace", MenuAction::RenameWorkspace),
     ("rename tab", MenuAction::RenameTab),
