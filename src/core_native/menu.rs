@@ -190,7 +190,12 @@ fn overlay_area(overlay: &Overlay, frame: Rect) -> Rect {
     )
 }
 
-pub(crate) fn draw(frame: &mut ratatui::Frame, overlay: &Overlay, settings_lines: &[String]) {
+pub(crate) fn draw(
+    frame: &mut ratatui::Frame,
+    overlay: &Overlay,
+    settings_lines: &[String],
+    accent: Color,
+) {
     let area = overlay_area(overlay, frame.area());
     frame.render_widget(Clear, area);
     match overlay {
@@ -202,9 +207,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame, overlay: &Overlay, settings_lines
                     if index == *highlighted {
                         Line::from(Span::styled(
                             format!(" ❯ {label}"),
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(accent).add_modifier(Modifier::BOLD),
                         ))
                     } else {
                         Line::from(format!("   {label}"))

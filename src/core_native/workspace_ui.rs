@@ -299,6 +299,7 @@ fn draw(
     action_error: Option<&str>,
     startup_notice: Option<&str>,
     selection: Option<&Selection>,
+    accent: Color,
 ) {
     let areas = Layout::vertical([
         Constraint::Length(2),
@@ -316,9 +317,7 @@ fn draw(
         Paragraph::new(Line::from(vec![
             Span::styled(
                 "Herdr",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(" · core-native · {workspace_name}")),
         ])),
@@ -337,9 +336,9 @@ fn draw(
             tab_spans.push(Span::raw(" "));
         }
         let style = match action {
-            Some(index) if Some(index) == active_tab => Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Some(index) if Some(index) == active_tab => {
+                Style::default().fg(accent).add_modifier(Modifier::BOLD)
+            }
             Some(_) => Style::default().fg(Color::Gray),
             None => Style::default().fg(Color::DarkGray),
         };
@@ -421,7 +420,7 @@ fn draw(
             let block = Block::bordered()
                 .title(core_title(pane))
                 .border_style(if focused {
-                    Style::default().fg(Color::Cyan)
+                    Style::default().fg(accent)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 });
@@ -821,9 +820,15 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     action_error.as_deref(),
                     startup_notice.as_deref(),
                     selection.as_ref(),
+                    crate::config::theme::parse_color(&current_config.ui.accent),
                 );
                 if let Some(current) = &overlay {
-                    menu::draw(frame, current, &menu::settings_lines(&current_config));
+                    menu::draw(
+                        frame,
+                        current,
+                        &menu::settings_lines(&current_config),
+                        crate::config::theme::parse_color(&current_config.ui.accent),
+                    );
                 }
             })?;
             needs_draw = false;
@@ -1050,6 +1055,24 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                         }
                     }
                     continue;
+                }
+                // Programs with mouse reporting (e.g. agent TUIs) get the
+                // event; local selection/scroll only when they don't take it.
+                if let Some(pane_id) = hovered_pane(&layout, mouse.column, mouse.row) {
+                    if let Some(runtime) = session.pane_runtime(pane_id) {
+                        if runtime.mouse_reporting_enabled() {
+                            if let Some(info) = layout.panes.iter().find(|info| info.id == pane_id)
+                            {
+                                let position = crate::input::mouse::Position::Cell {
+                                    column: mouse.column.saturating_sub(info.inner_rect.x),
+                                    row: mouse.row.saturating_sub(info.inner_rect.y),
+                                };
+                                if runtime.send_mouse(mouse.kind, position, mouse.modifiers) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
                 if menu::menu_button_hit(frame, mouse) {
                     overlay = Some(Overlay::menu());

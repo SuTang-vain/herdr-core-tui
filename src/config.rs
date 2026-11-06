@@ -6,7 +6,7 @@ mod model;
 mod sidebar;
 mod sound;
 mod tab_bar;
-mod theme;
+pub(crate) mod theme;
 mod window_title;
 mod write;
 

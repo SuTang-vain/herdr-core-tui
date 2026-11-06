@@ -331,6 +331,28 @@ impl TerminalRuntime {
         self.0.mouse_reporting_enabled()
     }
 
+    /// Forward a mouse event to the program inside the pane. Returns false
+    /// when the program has not enabled the matching mouse reporting mode,
+    /// so the caller can fall back to local selection/scrolling.
+    pub fn send_mouse(
+        &self,
+        kind: crossterm::event::MouseEventKind,
+        position: crate::input::mouse::Position,
+        modifiers: crossterm::event::KeyModifiers,
+    ) -> bool {
+        use crossterm::event::MouseEventKind;
+        let encoded = match kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.0.encode_mouse_wheel(kind, position, modifiers)
+            }
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                self.0.encode_mouse_motion(kind, position, modifiers)
+            }
+            _ => self.0.encode_mouse_button(kind, position, modifiers),
+        };
+        encoded.is_some_and(|bytes| self.try_send_bytes(bytes::Bytes::from(bytes)).is_ok())
+    }
+
     pub fn sgr_pixel_mouse_enabled(&self) -> bool {
         self.0.sgr_pixel_mouse_enabled()
     }
