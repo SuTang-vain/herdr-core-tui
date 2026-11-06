@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::layout::{NavDirection, PaneInfo};
+use crate::selection::Selection;
 
 use super::discovery::{CoreDiscovery, CoreTerminal};
 use super::events::{CoreEvent, CoreEventListener};
@@ -297,6 +298,7 @@ fn draw(
     move_pending: bool,
     action_error: Option<&str>,
     startup_notice: Option<&str>,
+    selection: Option<&Selection>,
 ) {
     let areas = Layout::vertical([
         Constraint::Length(2),
@@ -450,6 +452,33 @@ fn draw(
                     ),
                 };
                 frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), inner);
+            }
+        }
+    }
+
+    if let Some(selection) = selection.filter(|selection| selection.is_visible()) {
+        if let Some(tab) = session.active_tab() {
+            for info in &layout.panes {
+                if info.id != selection.pane_id {
+                    continue;
+                }
+                let metrics = tab
+                    .panes
+                    .get(&info.id)
+                    .and_then(|pane| pane.runtime.as_ref())
+                    .and_then(|runtime| runtime.scroll_metrics());
+                let buffer = frame.buffer_mut();
+                for viewport_row in 0..info.inner_rect.height {
+                    for col in 0..info.inner_rect.width {
+                        if selection.contains(viewport_row, col, metrics) {
+                            let position =
+                                (info.inner_rect.x + col, info.inner_rect.y + viewport_row);
+                            if let Some(cell) = buffer.cell_mut(position) {
+                                cell.set_style(Style::default().bg(Color::DarkGray));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -705,6 +734,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
     let mut action_error = None;
     let mut overlay: Option<Overlay> = None;
     let mut split_drag: Option<SplitDrag> = None;
+    let mut selection: Option<Selection> = None;
     let mut notified_blocked = std::collections::HashSet::new();
     let mut current_config = crate::config::Config::load().config;
     save_session(&session, &mut action_error);
@@ -790,6 +820,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     move_pending,
                     action_error.as_deref(),
                     startup_notice.as_deref(),
+                    selection.as_ref(),
                 );
                 if let Some(current) = &overlay {
                     menu::draw(frame, current, &menu::settings_lines(&current_config));
@@ -832,6 +863,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     }
                     continue;
                 }
+                selection = None; // typing clears a kept selection
                 if move_pending {
                     move_pending = false;
                     if let Some(direction) = direction_for_key(key.code) {
@@ -1046,6 +1078,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                 }
                 match mouse.kind {
                     MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                        selection = None; // any new click retires a kept selection
                         match sidebar_hit(&session, &layout, frame, mouse.column, mouse.row) {
                             Some(SidebarHit::Workspace(index)) => {
                                 if index < session.workspaces.len() {
@@ -1071,12 +1104,37 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                                     if let Some(tab) = session.active_tab_mut() {
                                         tab.layout.focus_pane(pane_id);
                                     }
+                                    if let Some(info) =
+                                        layout.panes.iter().find(|info| info.id == pane_id)
+                                    {
+                                        let metrics = session
+                                            .pane_runtime(pane_id)
+                                            .and_then(|runtime| runtime.scroll_metrics());
+                                        selection = Some(Selection::anchor(
+                                            pane_id,
+                                            mouse.row.saturating_sub(info.inner_rect.y),
+                                            mouse.column.saturating_sub(info.inner_rect.x),
+                                            metrics,
+                                        ));
+                                    }
                                     save_session(&session, &mut action_error);
                                 }
                             }
                         }
                     }
                     MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                        if split_drag.is_none() {
+                            if let Some(current) = selection.as_mut() {
+                                if let Some(info) =
+                                    layout.panes.iter().find(|info| info.id == current.pane_id)
+                                {
+                                    let metrics = session
+                                        .pane_runtime(current.pane_id)
+                                        .and_then(|runtime| runtime.scroll_metrics());
+                                    current.drag(mouse.column, mouse.row, info.inner_rect, metrics);
+                                }
+                            }
+                        }
                         if let Some(drag) = &split_drag {
                             let ratio = match drag.direction {
                                 Direction::Horizontal => {
@@ -1096,6 +1154,27 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
                         if split_drag.take().is_some() {
                             save_session(&session, &mut action_error);
+                        }
+                        if let Some(current) = selection.as_mut() {
+                            if current.finish() {
+                                let text = session
+                                    .pane_runtime(current.pane_id)
+                                    .and_then(|runtime| runtime.extract_selection(current));
+                                match text {
+                                    Some(text) if !text.trim().is_empty() => {
+                                        match super::session::copy_to_clipboard(&text) {
+                                            Ok(()) => {
+                                                startup_notice = Some(format!(
+                                                    "copied {} chars",
+                                                    text.chars().count()
+                                                ))
+                                            }
+                                            Err(err) => action_error = Some(err.to_string()),
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     MouseEventKind::ScrollUp => {

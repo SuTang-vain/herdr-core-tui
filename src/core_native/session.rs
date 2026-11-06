@@ -1147,6 +1147,14 @@ impl CoreSession {
         ))
     }
 
+    pub fn pane_runtime(&self, pane_id: PaneId) -> Option<&TerminalRuntime> {
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .find_map(|tab| tab.panes.get(&pane_id))
+            .and_then(|pane| pane.runtime.as_ref())
+    }
+
     /// Scroll a pane's viewport without changing focus (mouse wheel).
     pub fn scroll_pane(&mut self, pane_id: PaneId, delta: isize) {
         if let Some(pane) = self.find_pane_mut(pane_id) {
@@ -1320,18 +1328,18 @@ impl CoreSession {
 }
 
 #[cfg(target_os = "macos")]
-fn copy_to_clipboard(text: &str) -> io::Result<()> {
+pub(crate) fn copy_to_clipboard(text: &str) -> io::Result<()> {
     clipboard_pipe("pbcopy", &[], text)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_to_clipboard(text: &str) -> io::Result<()> {
+pub(crate) fn copy_to_clipboard(text: &str) -> io::Result<()> {
     clipboard_pipe("wl-copy", &[], text)
         .or_else(|_| clipboard_pipe("xclip", &["-selection", "clipboard"], text))
 }
 
 #[cfg(windows)]
-fn copy_to_clipboard(text: &str) -> io::Result<()> {
+pub(crate) fn copy_to_clipboard(text: &str) -> io::Result<()> {
     clipboard_pipe("clip", &[], text)
 }
 
