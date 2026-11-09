@@ -14,6 +14,7 @@ use crate::render_signal::RenderSignal;
 use crate::terminal::TerminalRuntime;
 
 use super::discovery::{CoreDiscovery, CoreTerminal, SPACE_LABEL, TAB_LABEL, WHERE_LABEL};
+use super::doc_layout::{DocNode, DocSpace};
 use super::events::{CoreChange, CoreEvent};
 use super::resume;
 use super::store::{
@@ -28,6 +29,8 @@ use super::store::{
 struct CoreDerivedLayout {
     workspaces: Vec<DerivedWorkspace>,
     unorganized: Vec<CoreTerminal>,
+    /// Every live terminal seen, including ones already organized.
+    terminals: Vec<CoreTerminal>,
 }
 
 struct DerivedWorkspace {
@@ -47,8 +50,20 @@ impl CoreDerivedLayout {
         self.workspaces.is_empty()
     }
 
+    /// Live terminals by address, for looking up what a document leaf refers to.
+    fn terminals_by_address(&self) -> std::collections::HashMap<String, CoreTerminal> {
+        self.terminals
+            .iter()
+            .map(|core| (core.address.clone(), core.clone()))
+            .collect()
+    }
+
     fn derive(terminals: Vec<CoreTerminal>) -> Self {
-        let mut derived = Self::default();
+        let mut derived = Self {
+            workspaces: Vec::new(),
+            unorganized: Vec::new(),
+            terminals: terminals.clone(),
+        };
         for core in terminals {
             if core.state.as_deref() != Some("live") {
                 continue;
@@ -540,6 +555,7 @@ impl CoreSession {
         discovery: &CoreDiscovery,
         context: CoreRuntimeContext,
         live_terminals: Vec<CoreTerminal>,
+        doc_spaces: &[DocSpace],
     ) -> io::Result<Self> {
         if snapshot.version > CORE_NATIVE_STORE_VERSION {
             return Err(io::Error::new(
@@ -585,9 +601,13 @@ impl CoreSession {
             session.workspaces.push(restored_workspace);
         }
         let mut derived = CoreDerivedLayout::derive(live_terminals);
-        if session.workspaces.is_empty() && !derived.is_empty() {
-            // The store is empty (fresh start or never organized): rebuild the
-            // whole view from the labels other core clients already wrote.
+        if session.workspaces.is_empty() && !doc_spaces.is_empty() {
+            // The app document is the shared structure: adopt its trees and
+            // weights instead of rebuilding flat ones from labels.
+            session.build_from_doc(doc_spaces, &derived.terminals_by_address(), discovery)?;
+        } else if session.workspaces.is_empty() && !derived.is_empty() {
+            // No document (older core, or nothing wrote one): rebuild the view
+            // from the labels other core clients already wrote.
             session.build_derived(&derived, discovery)?;
         } else {
             session.merge_derived(&mut derived, discovery);
@@ -638,6 +658,87 @@ impl CoreSession {
             }
             if !restored.tabs.is_empty() {
                 self.workspaces.push(restored);
+            }
+        }
+        Ok(())
+    }
+
+    /// Build workspaces from the shared app document. Every leaf keeps the
+    /// address the app recorded, so the same terminal appears in the same
+    /// position in both clients.
+    fn build_from_doc(
+        &mut self,
+        doc_spaces: &[DocSpace],
+        terminals: &std::collections::HashMap<String, CoreTerminal>,
+        discovery: &CoreDiscovery,
+    ) -> io::Result<()> {
+        for space in doc_spaces {
+            let cwd = space
+                .folder
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let mut workspace = CoreWorkspace::new(space.id.clone(), cwd);
+            // The document may leave a space or tab unnamed; the shared
+            // `where` label still carries a readable name from other clients.
+            workspace.name = space.name.clone().or_else(|| {
+                space
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.root.as_ref())
+                    .flat_map(DocNode::addresses)
+                    .find_map(|address| terminals.get(&address))
+                    .and_then(|core| core.where_parts())
+                    .map(|(space_name, _)| space_name)
+            });
+            for tab in &space.tabs {
+                let Some(root) = &tab.root else {
+                    continue;
+                };
+                let (snapshot, addresses) = root.to_layout();
+                let (layout_root, id_map) = restore_node_remapped(&snapshot);
+                let Some(root_pane) = id_map.values().next().copied() else {
+                    continue;
+                };
+                let mut new_tab = CoreTab {
+                    id: tab.id.clone(),
+                    name: tab.name.clone().or_else(|| {
+                        addresses
+                            .iter()
+                            .find_map(|(address, _)| terminals.get(address))
+                            .and_then(|core| core.where_parts())
+                            .map(|(_, tab_name)| tab_name)
+                    }),
+                    layout: TileLayout::from_saved(layout_root, root_pane),
+                    zoomed: false,
+                    panes: HashMap::new(),
+                };
+                for (address, index) in addresses {
+                    let Some(pane_id) = id_map.get(&index).copied() else {
+                        continue;
+                    };
+                    let cwd = terminals
+                        .get(&address)
+                        .and_then(|core| core.cwd.as_deref().map(PathBuf::from))
+                        .unwrap_or_else(|| workspace.cwd.clone());
+                    let (pane, notice) = CorePane::restore(
+                        pane_id,
+                        CorePaneSnapshot {
+                            core_address: address,
+                            cwd,
+                            agent_session: None,
+                        },
+                        discovery,
+                        &self.context,
+                    );
+                    new_tab.panes.insert(pane_id, pane);
+                    self.notices.extend(notice);
+                }
+                workspace.tabs.push(new_tab);
+            }
+            if !workspace.tabs.is_empty() {
+                self.workspaces.push(workspace);
             }
         }
         Ok(())
@@ -1155,6 +1256,42 @@ impl CoreSession {
             .and_then(|pane| pane.runtime.as_ref())
     }
 
+    /// Publish this session's structure into the shared app document so the
+    /// desktop app shows the same spaces, tabs, splits, and names. Spaces the
+    /// document has that this client does not know about are preserved, and a
+    /// write that raced another client is retried by the store.
+    pub fn sync_doc(&self, doc: &super::doc::DocStore) -> io::Result<()> {
+        use serde_json::{json, Value};
+
+        let spaces: Vec<Value> = self.workspaces.iter().map(space_to_doc).collect();
+        let ours: std::collections::HashSet<&str> = self
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.as_str())
+            .collect();
+        doc.update(super::doc::APP_DOC, |current| {
+            let mut value = current.unwrap_or_else(|| json!({}));
+            if !value.is_object() {
+                value = json!({});
+            }
+            let mut merged = spaces.clone();
+            if let Some(existing) = value.get("spaces").and_then(Value::as_array) {
+                for entry in existing {
+                    let known = entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| ours.contains(id));
+                    if !known {
+                        merged.push(entry.clone());
+                    }
+                }
+            }
+            value["spaces"] = json!(merged);
+            value
+        })
+        .map(|_| ())
+    }
+
     /// Scroll a pane's viewport without changing focus (mouse wheel).
     pub fn scroll_pane(&mut self, pane_id: PaneId, delta: isize) {
         if let Some(pane) = self.find_pane_mut(pane_id) {
@@ -1361,6 +1498,64 @@ fn clipboard_pipe(program: &str, args: &[&str], text: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!("{program} exited with {status}")))
+    }
+}
+
+fn space_to_doc(workspace: &CoreWorkspace) -> serde_json::Value {
+    serde_json::json!({
+        "id": workspace.id,
+        "name": workspace.name.clone().unwrap_or_default(),
+        "folder": workspace.cwd.to_string_lossy(),
+        "tabs": workspace.tabs.iter().map(tab_to_doc).collect::<Vec<_>>(),
+    })
+}
+
+fn tab_to_doc(tab: &CoreTab) -> serde_json::Value {
+    let root = layout_to_doc_node(tab.layout.root(), &tab.panes, &tab.id)
+        .map(|node| node.to_json(&tab.id));
+    serde_json::json!({
+        "id": tab.id,
+        "name": tab.name.clone().unwrap_or_default(),
+        "root": root,
+    })
+}
+
+/// Convert a live `TileLayout` into the document tree. Panes without a known
+/// terminal address are skipped, which can only happen for a pane whose
+/// terminal was never created.
+fn layout_to_doc_node(
+    node: &crate::layout::Node,
+    panes: &HashMap<crate::layout::PaneId, CorePane>,
+    id: &str,
+) -> Option<super::doc_layout::DocNode> {
+    use super::doc_layout::DocNode;
+    match node {
+        crate::layout::Node::Pane(pane_id) => {
+            let address = panes.get(pane_id)?.core.address.clone();
+            Some(DocNode::Pane { address })
+        }
+        crate::layout::Node::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            let first = layout_to_doc_node(first, panes, &format!("{id}-a"))?;
+            let second = layout_to_doc_node(second, panes, &format!("{id}-b"))?;
+            Some(DocNode::Split {
+                direction: match direction {
+                    ratatui::layout::Direction::Horizontal => {
+                        crate::persist::DirectionSnapshot::Horizontal
+                    }
+                    ratatui::layout::Direction::Vertical => {
+                        crate::persist::DirectionSnapshot::Vertical
+                    }
+                },
+                ratio: *ratio,
+                first: Box::new(first),
+                second: Box::new(second),
+            })
+        }
     }
 }
 

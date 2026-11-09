@@ -13,6 +13,8 @@ use crate::layout::{NavDirection, PaneInfo};
 use crate::selection::Selection;
 
 use super::discovery::{CoreDiscovery, CoreTerminal};
+use super::doc::{DocStore, APP_DOC};
+use super::doc_layout;
 use super::events::{CoreEvent, CoreEventListener};
 use super::menu::{self, MenuAction, Overlay, OverlayOutcome};
 use super::session::{CoreRuntimeContext, CoreSession};
@@ -569,6 +571,28 @@ fn save_session(session: &CoreSession, action_error: &mut Option<String>) {
     }
 }
 
+/// Persist locally and, when the core document is reachable, publish the
+/// structure so other clients (including the desktop app) see the same layout.
+/// A document failure is reported but never blocks the local save.
+fn save_session_with_doc(
+    session: &CoreSession,
+    doc: &DocStore,
+    action_error: &mut Option<String>,
+    startup_notice: &mut Option<String>,
+) {
+    save_session(session, action_error);
+    if action_error.is_none() {
+        match session.sync_doc(doc) {
+            Ok(()) => *startup_notice = None,
+            Err(err) => {
+                *startup_notice = Some(format!(
+                    "layout saved locally; core document not updated: {err}"
+                ))
+            }
+        }
+    }
+}
+
 fn direction_for_key(key: KeyCode) -> Option<NavDirection> {
     match key {
         KeyCode::Left | KeyCode::Char('h') => Some(NavDirection::Left),
@@ -604,6 +628,7 @@ fn apply_overlay_outcome(
     action_error: &mut Option<String>,
     startup_notice: &mut Option<String>,
     current_config: &mut crate::config::Config,
+    doc: &DocStore,
 ) -> io::Result<bool> {
     match outcome {
         OverlayOutcome::Keep => {}
@@ -633,7 +658,7 @@ fn apply_overlay_outcome(
                     ) {
                         *action_error = Some(err.to_string());
                     }
-                    save_session(session, action_error);
+                    save_session_with_doc(session, doc, action_error, startup_notice);
                 }
                 MenuAction::RenameWorkspace => {
                     let current = session
@@ -664,10 +689,10 @@ fn apply_overlay_outcome(
                         restore,
                         action_error,
                     )?;
-                    save_session(session, action_error);
+                    save_session_with_doc(session, doc, action_error, startup_notice);
                 }
                 MenuAction::Detach => {
-                    save_session(session, action_error);
+                    save_session_with_doc(session, doc, action_error, startup_notice);
                     return Ok(true);
                 }
                 MenuAction::EditConfig => {
@@ -704,7 +729,7 @@ fn apply_overlay_outcome(
             if let Err(err) = result {
                 *action_error = Some(err.to_string());
             }
-            save_session(session, action_error);
+            save_session_with_doc(session, doc, action_error, startup_notice);
         }
     }
     Ok(false)
@@ -715,8 +740,23 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
     let render_dirty = context.render_dirty();
     let snapshot = store::load()?;
     let discovered = discovery.enrich(discovered);
-    let mut session =
-        CoreSession::restore_or_create(snapshot, &discovery, context, discovered.clone())?;
+    // The desktop app keeps its layout in a core document; reading it makes the
+    // same spaces, tabs, and splits appear here. A missing or unreadable
+    // document just falls back to labels.
+    let doc = DocStore::from_env();
+    let doc_spaces = doc
+        .get(APP_DOC)
+        .ok()
+        .and_then(|snapshot| snapshot.value)
+        .map(|value| doc_layout::parse_spaces(&value))
+        .unwrap_or_default();
+    let mut session = CoreSession::restore_or_create(
+        snapshot,
+        &discovery,
+        context,
+        discovered.clone(),
+        &doc_spaces,
+    )?;
     let (mut _core_listener, mut core_events) = CoreEventListener::spawn(&discovery)?;
     // When the stream drops, retry with capped exponential backoff instead of
     // leaving the UI frozen on the last known state.
@@ -736,7 +776,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
     let mut selection: Option<Selection> = None;
     let mut notified_blocked = std::collections::HashSet::new();
     let mut current_config = crate::config::Config::load().config;
-    save_session(&session, &mut action_error);
+    save_session_with_doc(&session, &doc, &mut action_error, &mut startup_notice);
 
     let size = terminal.size()?;
     let mut layout = view_layout(&session, Rect::new(0, 0, size.width, size.height));
@@ -862,6 +902,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                             &mut action_error,
                             &mut startup_notice,
                             &mut current_config,
+                            &doc,
                         )? {
                             return Ok(());
                         }
@@ -873,7 +914,12 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     move_pending = false;
                     if let Some(direction) = direction_for_key(key.code) {
                         session.move_direction(direction, layout.content);
-                        save_session(&session, &mut action_error);
+                        save_session_with_doc(
+                            &session,
+                            &doc,
+                            &mut action_error,
+                            &mut startup_notice,
+                        );
                     }
                     continue;
                 }
@@ -893,20 +939,35 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     };
                     match action {
                         KeyCode::Char('q') => {
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                             return Ok(());
                         }
                         KeyCode::Char('D') => {
                             match session.remove_focused_missing() {
                                 Ok(outcome) => {
                                     if outcome.exit_client {
-                                        save_session(&session, &mut action_error);
+                                        save_session_with_doc(
+                                            &session,
+                                            &doc,
+                                            &mut action_error,
+                                            &mut startup_notice,
+                                        );
                                         return Ok(());
                                     }
                                 }
                                 Err(err) => action_error = Some(err.to_string()),
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('a') => {
                             adopt_flow(
@@ -917,39 +978,69 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                                 &mut restore,
                                 &mut action_error,
                             )?;
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('v') => {
                             if let Err(err) = session.split(&discovery, Direction::Horizontal) {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('-') => {
                             if let Err(err) = session.split(&discovery, Direction::Vertical) {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('x') => {
                             let outcome = session.close_focused(&discovery)?;
                             if !outcome.closed {
                                 action_error = Some("no pane was closed".into());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                             if outcome.exit_client {
                                 return Ok(());
                             }
                         }
                         KeyCode::Char('z') => {
                             session.toggle_zoom();
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('c') => {
                             if let Err(err) = session.add_tab(&discovery) {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('N') => {
                             if let Err(err) =
@@ -957,29 +1048,59 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                             {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('n') => {
                             session.next_tab(1);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('p') => {
                             session.next_tab(-1);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char(']') => {
                             session.next_workspace(1);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('[') => {
                             session.next_workspace(-1);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('r') => session.refresh_core(&discovery),
                         KeyCode::Char('g') => overlay = Some(Overlay::menu()),
                         KeyCode::Char('m') => move_pending = true,
                         KeyCode::Char('b') => {
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                             let terminals =
                                 discovery.discover().unwrap_or_else(|_| discovered.clone());
                             open_browser(&discovery, terminals, &mut terminal, &mut restore)?;
@@ -989,28 +1110,58 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                             if let Err(err) = session.restore_focused(&discovery) {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('H') => {
                             session.swap_direction(NavDirection::Left, layout.content);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('L') => {
                             session.swap_direction(NavDirection::Right, layout.content);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('K') => {
                             session.swap_direction(NavDirection::Up, layout.content);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         KeyCode::Char('J') => {
                             session.swap_direction(NavDirection::Down, layout.content);
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         code => {
                             if let Some(direction) = direction_for_key(code) {
                                 session.focus_direction(direction, layout.content);
-                                save_session(&session, &mut action_error);
+                                save_session_with_doc(
+                                    &session,
+                                    &doc,
+                                    &mut action_error,
+                                    &mut startup_notice,
+                                );
                             }
                         }
                     }
@@ -1028,7 +1179,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     if let Err(err) = session.restore_focused(&discovery) {
                         action_error = Some(err.to_string());
                     }
-                    save_session(&session, &mut action_error);
+                    save_session_with_doc(&session, &doc, &mut action_error, &mut startup_notice);
                     continue;
                 }
                 session.send_key(key)?;
@@ -1050,6 +1201,7 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                             &mut action_error,
                             &mut startup_notice,
                             &mut current_config,
+                            &doc,
                         )? {
                             return Ok(());
                         }
@@ -1086,14 +1238,24 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                                     workspace.active_tab = index;
                                 }
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                             continue;
                         }
                         Some(None) => {
                             if let Err(err) = session.add_tab(&discovery) {
                                 action_error = Some(err.to_string());
                             }
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                             continue;
                         }
                         None => {}
@@ -1106,14 +1268,24 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                             Some(SidebarHit::Workspace(index)) => {
                                 if index < session.workspaces.len() {
                                     session.active_workspace = index;
-                                    save_session(&session, &mut action_error);
+                                    save_session_with_doc(
+                                        &session,
+                                        &doc,
+                                        &mut action_error,
+                                        &mut startup_notice,
+                                    );
                                 }
                             }
                             Some(SidebarHit::Pane(pane_id)) => {
                                 if let Some(tab) = session.active_tab_mut() {
                                     tab.layout.focus_pane(pane_id);
                                 }
-                                save_session(&session, &mut action_error);
+                                save_session_with_doc(
+                                    &session,
+                                    &doc,
+                                    &mut action_error,
+                                    &mut startup_notice,
+                                );
                             }
                             None => {
                                 let border = session.active_tab().and_then(|tab| {
@@ -1140,7 +1312,12 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                                             metrics,
                                         ));
                                     }
-                                    save_session(&session, &mut action_error);
+                                    save_session_with_doc(
+                                        &session,
+                                        &doc,
+                                        &mut action_error,
+                                        &mut startup_notice,
+                                    );
                                 }
                             }
                         }
@@ -1176,7 +1353,12 @@ pub(crate) fn run(discovery: CoreDiscovery, discovered: Vec<CoreTerminal>) -> io
                     }
                     MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
                         if split_drag.take().is_some() {
-                            save_session(&session, &mut action_error);
+                            save_session_with_doc(
+                                &session,
+                                &doc,
+                                &mut action_error,
+                                &mut startup_notice,
+                            );
                         }
                         if let Some(current) = selection.as_mut() {
                             if current.finish() {

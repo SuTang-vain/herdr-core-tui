@@ -42,6 +42,8 @@ struct EventEnvelope {
 struct EventParams {
     #[serde(rename = "type")]
     kind: String,
+    /// Absent for document events, which name a document instead of a terminal.
+    #[serde(default)]
     terminal: String,
     #[serde(default)]
     data: serde_json::Value,
@@ -161,6 +163,22 @@ mod tests {
         assert_eq!(change.kind, "status");
         assert_eq!(change.address, "t1");
         assert_eq!(change.data["state"], "working");
+    }
+
+    #[test]
+    fn document_events_parse_and_are_ignored_by_the_session() {
+        // Core emits a `doc` event whenever a document is written, including
+        // this client's own layout writes. It names a document, not a terminal.
+        let event = parse_event(
+            r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"name":"herdr-app","version":129},"seq":626,"type":"doc"}}"#,
+        )
+        .expect("doc event");
+        let CoreEvent::Changed(change) = event else {
+            panic!("expected change");
+        };
+        assert_eq!(change.kind, "doc");
+        assert!(change.address.is_empty());
+        assert_eq!(change.data["name"], "herdr-app");
     }
 
     #[test]

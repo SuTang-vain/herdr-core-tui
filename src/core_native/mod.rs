@@ -5,6 +5,8 @@
 //! host bridge used by `core_backend`.
 
 mod discovery;
+mod doc;
+mod doc_layout;
 mod events;
 mod menu;
 mod resume;
